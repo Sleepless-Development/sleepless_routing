@@ -15,7 +15,7 @@ Named routing buckets for FiveM. Put players in an instance without keeping your
 - Named buckets, created once and reused by name
 - Clusters group those buckets under one id
 - Global world on bucket `0`, hidden bucket on `1`
-- Replicated player state: `currentBucket`, `oldBucket`, `currentBucketName`
+- Replicated player state: `routing` (`bucket`, `previous`, `name`)
 - The player's vehicle and attached objects move with them
 - Population flag per named bucket
 - Framework agnostic. No framework resource is required
@@ -71,23 +71,24 @@ exports.sleepless_routing:addBucketToCluster('hotel', 'hotel_floor_2')
 exports.sleepless_routing:triggerClientEventForCluster('myresource:client:hotelAlert', 'hotel', message)
 ```
 
-`currentBucket` updates when any script moves the player, including `qbx_core`'s bucket helper.
+`routing` updates when any script moves the player, including `qbx_core`'s bucket helper.
 
 Restarting the resource sends every online player back to bucket `0`.
 
 ## Player state
 
-These state bag fields are replicated:
+One replicated state bag, `routing`:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `currentBucket` | `number` | Bucket the player was moved into |
-| `oldBucket` | `number` | Bucket they were in before the last move |
-| `currentBucketName` | `string \| nil` | Name of the current bucket. `nil` for global and hidden |
+| `bucket` | `number` | Bucket the player was moved into. `0` is valid |
+| `previous` | `number \| nil` | Bucket they were in before the last move |
+| `name` | `string \| nil` | Name of the current bucket. `nil` for global and hidden |
 
 ```lua
-local bucket = Player(source).state.currentBucket
-local name = Player(source).state.currentBucketName
+local routing = Player(source).state.routing
+local bucket = routing and routing.bucket
+local name = routing and routing.name
 ```
 
 ## Debug

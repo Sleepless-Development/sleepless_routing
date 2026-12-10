@@ -13,10 +13,13 @@ local LOCKDOWN_MODES = {
 
 local nextBucketId = 2
 
+local LEGACY_ROUTING_KEYS = { 'currentBucket', 'oldBucket', 'currentBucketName' }
+
 local buckets = {}
 local bucketNames = {}
 local clusters = {}
 local routingPlayers = {}
+local publishEpoch = {}
 
 local addPlayerToBucket
 
@@ -24,13 +27,44 @@ local function isLockdownMode(mode)
     return type(mode) == 'string' and LOCKDOWN_MODES[mode] == true
 end
 
-local function publishBucketState(playerState, bucket, previousBucket)
-    if previousBucket ~= nil then
-        playerState:set('oldBucket', previousBucket, true)
-    end
+local function readRouting(playerState)
+    local routing = playerState.routing
+    if type(routing) ~= 'table' then return end
+    return routing
+end
 
-    playerState:set('currentBucket', bucket, true)
-    playerState:set('currentBucketName', bucketNames[bucket], true)
+local function clearLegacyRoutingState(playerState)
+    for i = 1, #LEGACY_ROUTING_KEYS do
+        local key = LEGACY_ROUTING_KEYS[i]
+        if playerState[key] ~= nil then
+            playerState:set(key, nil, true)
+        end
+    end
+end
+
+local function publishBucketState(playerState, bucket, previousBucket)
+    bucket = tonumber(bucket)
+    previousBucket = tonumber(previousBucket)
+    if bucket == nil then return end
+
+    playerState:set('routing', {
+        bucket = bucket,
+        previous = previousBucket,
+        name = bucketNames[bucket],
+    }, true)
+
+    clearLegacyRoutingState(playerState)
+end
+
+local function nextPublishEpoch(playerId)
+    local epoch = (publishEpoch[playerId] or 0) + 1
+    publishEpoch[playerId] = epoch
+    return epoch
+end
+
+local function publishTracked(playerId, playerState, bucket, previousBucket)
+    nextPublishEpoch(playerId)
+    publishBucketState(playerState, bucket, previousBucket)
 end
 
 local function resolveBucketId(bucket)
@@ -72,8 +106,7 @@ local function movePlayerEntities(playerId, bucket)
     if vehicle ~= 0 and DoesEntityExist(vehicle) then
         SetEntityRoutingBucket(vehicle, bucket)
 
-        local seats = GetVehicleMaxNumberOfPassengers(vehicle)
-        for seat = -1, seats - 1 do
+        for seat = -1, 30 do
             local occupant = GetPedInVehicleSeat(vehicle, seat)
             if occupant ~= 0 and occupant ~= ped and DoesEntityExist(occupant) then
                 local occupantId = getPlayerIdFromPed(occupant)
@@ -104,9 +137,17 @@ local function getPlayerBucket(playerId)
     local player = Player(playerId)
     if not player or not player.state then return end
 
+    local routing = readRouting(player.state)
+    local currentBucket
+    local oldBucket
+    if routing then
+        currentBucket = tonumber(routing.bucket)
+        oldBucket = tonumber(routing.previous)
+    end
+
     return {
-        currentBucket = player.state.currentBucket,
-        oldBucket = player.state.oldBucket,
+        currentBucket = currentBucket,
+        oldBucket = oldBucket,
         bucket = GetPlayerRoutingBucket(playerId),
     }
 end
@@ -131,13 +172,19 @@ function addPlayerToBucket(playerId, bucket, force)
     local liveBucket = GetPlayerRoutingBucket(playerId)
 
     if liveBucket == bucket and not force then
-        if playerState.currentBucket ~= bucket then
-            local previousBucket = playerState.oldBucket
-            if previousBucket == nil then
-                previousBucket = liveBucket
+        local routing = readRouting(playerState)
+        local published
+        if routing then
+            published = tonumber(routing.bucket)
+        end
+
+        if published ~= bucket then
+            local previousBucket = liveBucket
+            if routing and routing.previous ~= nil then
+                previousBucket = tonumber(routing.previous)
             end
 
-            publishBucketState(playerState, liveBucket, previousBucket)
+            publishTracked(playerId, playerState, liveBucket, previousBucket)
         end
 
         return true
@@ -145,12 +192,11 @@ function addPlayerToBucket(playerId, bucket, force)
 
     routingPlayers[playerId] = true
 
-    playerState:set('oldBucket', liveBucket, true)
     SetPlayerRoutingBucket(playerId, bucket)
     movePlayerEntities(playerId, bucket)
 
     local applied = GetPlayerRoutingBucket(playerId)
-    publishBucketState(playerState, applied)
+    publishTracked(playerId, playerState, applied, liveBucket)
     routingPlayers[playerId] = nil
     return applied == bucket
 end
@@ -253,7 +299,7 @@ local function getPlayersInBucket(bucket)
     local occupants = {}
     local count = 0
 
-    for i = 1, #players do
+    for i = 1, #players do 
         local playerId = tonumber(players[i])
         if playerId and GetPlayerRoutingBucket(playerId) == bucketId then
             count += 1
@@ -406,8 +452,13 @@ local function clearBucketNameState(bucketId)
     for i = 1, #players do
         local playerId = tonumber(players[i])
         local player = playerId and Player(playerId)
-        if player and player.state.currentBucket == bucketId then
-            player.state:set('currentBucketName', nil, true)
+        local routing = player and player.state and readRouting(player.state)
+        local published = routing and tonumber(routing.bucket)
+        if published == bucketId and routing.name ~= nil then
+            player.state:set('routing', {
+                bucket = published,
+                previous = tonumber(routing.previous),
+            }, true)
         end
     end
 end
@@ -451,10 +502,12 @@ local function initPlayerBucket(playerId)
 
     local player = Player(playerId)
     if not player or not player.state then return end
-    if player.state.currentBucket ~= nil then return end
+
+    local routing = readRouting(player.state)
+    if routing and tonumber(routing.bucket) ~= nil then return end
 
     local liveBucket = GetPlayerRoutingBucket(playerId)
-    publishBucketState(player.state, liveBucket, liveBucket)
+    publishTracked(playerId, player.state, liveBucket, liveBucket)
 end
 
 local function initJoiningPlayer()
@@ -471,16 +524,18 @@ local function resetOnlinePlayers()
         local playerId = tonumber(players[i])
         local player = playerId and Player(playerId)
         if player and player.state then
+            routingPlayers[playerId] = true
             SetPlayerRoutingBucket(playerId, GLOBAL_BUCKET)
             movePlayerEntities(playerId, GLOBAL_BUCKET)
-            publishBucketState(player.state, GLOBAL_BUCKET, GLOBAL_BUCKET)
+            publishTracked(playerId, player.state, GLOBAL_BUCKET, GLOBAL_BUCKET)
+            routingPlayers[playerId] = nil
         end
     end
 end
 
 local function onResourceStart(resourceName)
     if resourceName ~= GetCurrentResourceName() then return end
-    resetOnlinePlayers()
+    SetTimeout(0, resetOnlinePlayers)
 end
 
 local function onQbPlayerLoaded(player)
@@ -494,26 +549,149 @@ local function onPlayerBucketChanged(playerId, bucket, oldBucket)
     bucket = tonumber(bucket)
     oldBucket = tonumber(oldBucket)
     if not playerId or bucket == nil then return end
+    if routingPlayers[playerId] then return end
 
+    local epoch = nextPublishEpoch(playerId)
+
+    SetTimeout(0, function()
+        if publishEpoch[playerId] ~= epoch then return end
+
+        local player = Player(playerId)
+        if not player or not player.state then return end
+        publishBucketState(player.state, bucket, oldBucket)
+    end)
+end
+
+local function tell(playerId, description)
+    lib.print.info(description)
+    lib.notify(playerId, {
+        title = 'Routing',
+        description = description,
+        type = 'inform',
+    })
+end
+
+local function formatRouting(playerId)
     local player = Player(playerId)
-    if not player or not player.state then return end
+    local routing = player and player.state and readRouting(player.state)
+    if not routing then return 'routing missing' end
 
-    publishBucketState(player.state, bucket, oldBucket)
+    return ('bucket %s, previous %s, name %s'):format(
+        tostring(routing.bucket),
+        tostring(routing.previous),
+        tostring(routing.name)
+    )
 end
 
 local function setRouteCommand(playerId, args)
     if playerId == 0 then return end
 
     local name = args[1]
-    if not name or name == '' then
+    if name and name ~= '' then
+        local bucketId = requestBucketId(name, false)
+        if not bucketId then return end
+        addPlayerToBucket(playerId, bucketId, true)
+    else
         routePlayerToGlobalBucket(playerId)
+    end
+
+    tell(playerId, formatRouting(playerId))
+end
+
+local function routeTestCommand(playerId, args)
+    if playerId == 0 then return end
+
+    local action = args[1]
+    if action == 'setup' then
+        local created = createCluster('hotel')
+        local lobby = requestBucketId('hotel_lobby', false)
+        local floor = requestBucketId('hotel_floor_2', false)
+        local lobbyAdded = addBucketToCluster('hotel', 'hotel_lobby')
+        local floorAdded = addBucketToCluster('hotel', 'hotel_floor_2')
+        tell(playerId, ('cluster %s, lobby %s, floor %s, added %s %s'):format(
+            tostring(created),
+            tostring(lobby),
+            tostring(floor),
+            tostring(lobbyAdded),
+            tostring(floorAdded)
+        ))
         return
     end
 
-    local bucketId = requestBucketId(name, false)
-    if not bucketId then return end
+    if action == 'players' then
+        local ids = getPlayersInCluster('hotel')
+        if not ids then
+            tell(playerId, 'cluster missing')
+            return
+        end
+        tell(playerId, ('players %s'):format(json.encode(ids)))
+        return
+    end
 
-    addPlayerToBucket(playerId, bucketId, true)
+    if action == 'ping' then
+        local sent = triggerClientEventForCluster('ox_lib:notify', 'hotel', {
+            title = 'Routing',
+            description = 'cluster ping',
+            type = 'inform',
+        })
+        tell(playerId, ('ping %s'):format(tostring(sent)))
+        return
+    end
+
+    if action == 'lockdown' then
+        local bad = requestBucketId('route_bad', false, 'nope')
+        local openId = requestBucketId('route_open', false)
+        local strictId = requestBucketId('route_strict', false, 'strict')
+        if openId then
+            addPlayerToBucket(playerId, openId, true)
+        end
+        tell(playerId, ('bad %s, open %s, strict %s'):format(
+            tostring(bad),
+            tostring(openId),
+            tostring(strictId)
+        ))
+        return
+    end
+
+    if action == 'forget' then
+        local lobbyId = getBucketId('hotel_lobby')
+        if not lobbyId then
+            tell(playerId, 'hotel_lobby is not registered')
+            return
+        end
+
+        local stayed = {}
+        local players = GetPlayers()
+        for i = 1, #players do
+            local id = tonumber(players[i])
+            if id and GetPlayerRoutingBucket(id) == lobbyId then
+                stayed[#stayed + 1] = id
+            end
+        end
+
+        local removed = removeBucketId('hotel_lobby')
+        local nameGone = getBucketId('hotel_lobby') == nil
+        local stillThere = true
+        for i = 1, #stayed do
+            if GetPlayerRoutingBucket(stayed[i]) ~= lobbyId then
+                stillThere = false
+            end
+        end
+
+        local removedByName = removeBucketFromCluster('hotel', 'hotel_lobby')
+        local removedById = removeBucketFromCluster('hotel', lobbyId)
+        tell(playerId, ('removed %s, name gone %s, stayed %s in %s, by name %s, by id %s'):format(
+            tostring(removed),
+            tostring(nameGone),
+            tostring(stillThere),
+            tostring(lobbyId),
+            tostring(removedByName),
+            tostring(removedById)
+        ))
+        return
+    end
+
+    tell(playerId, 'use setup, players, ping, forget, or lockdown')
 end
 
 SetRoutingBucketPopulationEnabled(HIDDEN_BUCKET, false)
@@ -549,4 +727,5 @@ exports('moveEntityToGlobalBucket', moveEntityToGlobalBucket)
 
 if config.debug then
     RegisterCommand('setroute', setRouteCommand, true)
+    RegisterCommand('routetest', routeTestCommand, true)
 end

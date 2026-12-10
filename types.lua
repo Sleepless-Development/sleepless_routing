@@ -6,9 +6,14 @@
 ---@field population? boolean `SetRoutingBucketPopulationEnabled`
 ---@field lockdown? RoutingBucketLockdown `SetRoutingBucketEntityLockdownMode`
 
+---@class RoutingState
+---@field bucket number Replicated bucket. `0` is the global world.
+---@field previous number | nil Bucket before the last change.
+---@field name string | nil Registered name. `nil` for the global and hidden buckets.
+
 ---@class PlayerBucketState
----@field currentBucket number | nil Replicated `currentBucket` state. `0` is the global world.
----@field oldBucket number | nil Previous replicated bucket.
+---@field currentBucket number | nil `routing.bucket`. `0` is the global world.
+---@field oldBucket number | nil `routing.previous`.
 ---@field bucket number Live routing bucket from `GetPlayerRoutingBucket`.
 
 exports.sleepless_routing = {}
@@ -21,7 +26,7 @@ function exports.sleepless_routing:getPlayerBucket(playerId) end
 
 --- `server`
 --- Moves a player, the vehicle they are in, the other players in that vehicle, and objects attached to their ped.
---- Replicates `oldBucket`, `currentBucket`, and `currentBucketName`.
+--- Replicates `routing` as `{ bucket, previous, name }`.
 ---@param playerId number
 ---@param bucket number
 ---@param force? boolean Move again when the player is already in the bucket.
@@ -138,7 +143,7 @@ function exports.sleepless_routing:getPlayersInCluster(cluster) end
 function exports.sleepless_routing:triggerClientEventForCluster(eventName, cluster, ...) end
 
 --- `server`
---- Forgets a bucket name. Players left inside that numeric bucket stay there, and their `currentBucketName` is cleared.
+--- Forgets a bucket name. Players left inside that numeric bucket stay there, and their `routing.name` is cleared.
 ---@param name string
 ---@return boolean
 function exports.sleepless_routing:removeBucketId(name) end
